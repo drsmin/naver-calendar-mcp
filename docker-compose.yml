@@ -1,0 +1,16 @@
+services:
+  naver-calendar-mcp:
+    image: ghcr.io/drsmin/naver-calendar-mcp:latest
+    # 소스에서 직접 빌드하려면 위 image 대신 아래 줄을 사용하세요.
+    # build: .
+    container_name: naver-calendar-mcp
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8000:8000"
+    volumes:
+      # OAuth 연결 상태 저장 → 컨테이너를 재시작/업데이트해도 다시 로그인할 필요 없음
+      - naver-calendar-data:/data
+
+volumes:
+  naver-calendar-data:

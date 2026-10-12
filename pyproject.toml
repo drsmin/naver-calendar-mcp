@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "naver-calendar-mcp"
+dynamic = ["version"]
+description = "Unofficial MCP server for Naver Calendar (CalDAV) — 네이버 캘린더를 Claude 등 MCP 클라이언트에서 사용"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "drsmin" }]
+keywords = ["mcp", "naver", "calendar", "caldav", "claude", "네이버", "캘린더"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: End Users/Desktop",
+  "Natural Language :: Korean",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Office/Business :: Scheduling",
+]
+dependencies = [
+  "mcp>=2.2,<3",
+  "httpx2>=2.5",
+  "icalendar>=6.1,<8",
+  "recurring-ical-events>=3.3,<4",
+  "tzdata",
+  "uvicorn>=0.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+naver-calendar-mcp = "naver_calendar_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/drsmin/naver-calendar-mcp"
+Issues = "https://github.com/drsmin/naver-calendar-mcp/issues"
+
+[tool.hatch.version]
+path = "src/naver_calendar_mcp/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/naver_calendar_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP"]
+ignore = ["E501"]

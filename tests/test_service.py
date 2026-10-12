@@ -1,0 +1,190 @@
+import unittest
+
+import conftest  # noqa: F401
+
+from fake_caldav import FakeCalDAV
+from naver_calendar_mcp.caldav import AuthenticationError, CalDAVClient, CalDAVError
+from naver_calendar_mcp.config import CalDAVConfig
+from naver_calendar_mcp.ical import EventInputError
+from naver_calendar_mcp.service import CalendarService
+
+URL = "https://caldav.calendar.naver.com"
+
+WEEKLY = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Naver//Calendar//KO
+BEGIN:VEVENT
+UID:weekly-1
+DTSTAMP:20261001T000000Z
+DTSTART;TZID=Asia/Seoul:20261005T100000
+DTEND;TZID=Asia/Seoul:20261005T110000
+RRULE:FREQ=WEEKLY;BYDAY=MO
+SUMMARY:주간 회의
+LOCATION:본사 3층
+END:VEVENT
+END:VCALENDAR
+"""
+
+ALLDAY = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Naver//Calendar//KO
+BEGIN:VEVENT
+UID:allday-1
+DTSTAMP:20261001T000000Z
+DTSTART;VALUE=DATE:20261012
+DTEND;VALUE=DATE:20261013
+SUMMARY:아이 학교 재량휴업
+END:VEVENT
+END:VCALENDAR
+"""
+
+OLD = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Naver//Calendar//KO
+BEGIN:VEVENT
+UID:old-1
+DTSTAMP:20261001T000000Z
+DTSTART:20250101T010000Z
+DTEND:20250101T020000Z
+SUMMARY:작년 일정
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.fake = FakeCalDAV()
+        self.personal = self.fake.add_calendar("personal", "내 캘린더")
+        self.family = self.fake.add_calendar("family", "가족", color="#FF0000")
+        self.fake.add_calendar("tasks", "할 일", components=("VTODO",))
+        self.shared = self.fake.add_calendar("holiday", "대한민국 공휴일", read_only=True)
+        self.weekly = self.fake.add_event(self.personal, "weekly-1.ics", WEEKLY)
+        self.fake.add_event(self.family, "allday-1.ics", ALLDAY)
+        self.fake.add_event(self.family, "old-1.ics", OLD)
+        config = CalDAVConfig(username="tester", password="app-pass", url=URL)
+        self.service = CalendarService(config, CalDAVClient(config, transport=self.fake.transport()))
+
+    async def asyncTearDown(self):
+        await self.service.aclose()
+
+    async def test_list_calendars_skips_todo_only(self):
+        result = await self.service.list_calendars()
+        names = [c["name"] for c in result["calendars"]]
+        self.assertEqual(names, ["내 캘린더", "가족", "대한민국 공휴일"])
+        holiday = result["calendars"][2]
+        self.assertTrue(holiday["read_only"])
+        self.assertEqual(result["calendars"][0]["calendar_id"], "/calendar/tester/personal/")
+
+    async def test_list_events_expands_recurring_and_sorts(self):
+        result = await self.service.list_events("2026-10-12", "2026-10-12")
+        self.assertEqual(result["count"], 2)
+        first, second = result["events"]
+        self.assertEqual(first["summary"], "아이 학교 재량휴업")
+        self.assertTrue(first["all_day"])
+        self.assertEqual(second["summary"], "주간 회의")
+        self.assertEqual(second["start"], "2026-10-12T10:00:00+09:00")
+        self.assertTrue(second["recurring"])
+        self.assertEqual(second["event_id"], self.weekly)
+        self.assertEqual(second["calendar_name"], "내 캘린더")
+
+    async def test_list_events_range_and_filter(self):
+        result = await self.service.list_events(
+            "2026-10-01", "2026-10-31", calendar_ids=["/calendar/tester/personal/"]
+        )
+        self.assertEqual(result["count"], 4)  # 10/5, 12, 19, 26
+        result = await self.service.list_events("2026-10-01", "2026-10-31", calendar_ids=["가족"])
+        self.assertEqual([e["summary"] for e in result["events"]], ["아이 학교 재량휴업"])
+
+    async def test_server_omitting_calendar_data_uses_multiget(self):
+        self.fake.omit_calendar_data = True
+        result = await self.service.list_events("2026-10-12", "2026-10-12")
+        self.assertEqual(result["count"], 2)
+
+    async def test_search(self):
+        result = await self.service.search_events("3층", "2026-10-01", "2026-10-15")
+        self.assertEqual(result["count"], 2)
+        result = await self.service.search_events("없는말", "2026-10-01", "2026-10-15")
+        self.assertEqual(result["count"], 0)
+
+    async def test_create_get_update_delete(self):
+        created = await self.service.create_event(
+            "/calendar/tester/family/",
+            "치과 예약",
+            "2026-10-15T15:00",
+            reminder_minutes=[60],
+            location="역삼동",
+        )
+        event = created["event"]
+        event_id = event["event_id"]
+        self.assertTrue(event_id.startswith("/calendar/tester/family/"))
+        self.assertEqual(event["end"], "2026-10-15T16:00:00+09:00")
+
+        fetched = await self.service.get_event(event_id)
+        self.assertEqual(fetched["summary"], "치과 예약")
+        self.assertEqual(fetched["reminder_minutes"], [60])
+        self.assertEqual(fetched["calendar_name"], "가족")
+
+        updated = await self.service.update_event(event_id, start="2026-10-16T09:30", location="")
+        self.assertEqual(updated["event"]["start"], "2026-10-16T09:30:00+09:00")
+        self.assertEqual(updated["event"]["end"], "2026-10-16T10:30:00+09:00")
+        self.assertNotIn("location", updated["event"])
+
+        day = await self.service.list_events("2026-10-16", "2026-10-16")
+        self.assertEqual([e["summary"] for e in day["events"]], ["치과 예약"])
+
+        deleted = await self.service.delete_event(event_id)
+        self.assertEqual(deleted["summary"], "치과 예약")
+        day = await self.service.list_events("2026-10-16", "2026-10-16")
+        self.assertEqual(day["count"], 0)
+
+    async def test_create_defaults_to_first_writable_calendar(self):
+        created = await self.service.create_event(None, "종일 테스트", "2026-11-01")
+        self.assertEqual(created["event"]["calendar_name"], "내 캘린더")
+        self.assertTrue(created["event"]["all_day"])
+
+    async def test_read_only_calendar_rejected(self):
+        with self.assertRaises(EventInputError):
+            await self.service.create_event("대한민국 공휴일", "x", "2026-11-01")
+
+    async def test_conflict_when_changed_elsewhere(self):
+        res = await self.service.client.get_event(self.weekly)
+        # 다른 기기에서 먼저 수정된 상황
+        etag, data = self.personal.events[self.weekly]
+        self.personal.events[self.weekly] = ('"changed"', data)
+        with self.assertRaises(CalDAVError):
+            await self.service.client.update_event(self.weekly, data.encode(), res.etag)
+
+    async def test_bad_credentials_message(self):
+        config = CalDAVConfig(username="tester", password="wrong", url=URL)
+        service = CalendarService(config, CalDAVClient(config, transport=self.fake.transport()))
+        with self.assertRaises(AuthenticationError) as ctx:
+            await service.list_calendars()
+        self.assertIn("애플리케이션 비밀번호", str(ctx.exception))
+
+    async def test_rejects_foreign_host_event_id(self):
+        with self.assertRaises(CalDAVError):
+            await self.service.get_event("https://evil.example.com/steal.ics")
+        self.assertFalse(any("steal" in path for _, path in self.fake.requests))
+
+    async def test_range_validation(self):
+        with self.assertRaises(EventInputError):
+            await self.service.list_events("2026-10-12", "2026-10-01")
+        with self.assertRaises(EventInputError):
+            await self.service.list_events("2026-01-01", "2028-01-01")
+
+    async def test_collection_and_traversal_rejected(self):
+        from naver_calendar_mcp.caldav import NotFoundError
+
+        for bad in (
+            "/calendar/tester/personal/",
+            "/calendar/tester/personal/../holiday/x.ics",
+            "/principals/users/tester/x.ics",
+        ):
+            with self.assertRaises(NotFoundError, msg=bad):
+                await self.service.delete_event(bad)
+        self.assertFalse(any(m == "DELETE" for m, _ in self.fake.requests))
+
+
+if __name__ == "__main__":
+    unittest.main()
