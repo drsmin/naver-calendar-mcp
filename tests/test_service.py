@@ -138,6 +138,25 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         day = await self.service.list_events("2026-10-16", "2026-10-16")
         self.assertEqual(day["count"], 0)
 
+    async def test_update_recurring_end_only(self):
+        updated = await self.service.update_event(self.weekly, end="2026-12-21T12:00")
+        self.assertEqual(updated["event"]["start"], "2026-10-05T10:00:00+09:00")
+        self.assertEqual(updated["event"]["end"], "2026-10-05T12:00:00+09:00")
+        day = await self.service.list_events("2026-12-21", "2026-12-21")
+        self.assertEqual(
+            [(e["start"], e["end"]) for e in day["events"]],
+            [("2026-12-21T10:00:00+09:00", "2026-12-21T12:00:00+09:00")],
+        )
+
+    async def test_update_recurring_all_day_end_only_leaves_event_unchanged(self):
+        created = await self.service.create_event(None, "기념일", "2020-01-01", rrule="FREQ=YEARLY")
+        event_id = created["event"]["event_id"]
+        before = self.personal.events[event_id]
+        with self.assertRaises(EventInputError) as ctx:
+            await self.service.update_event(event_id, end="2026-12-25")
+        self.assertIn("start", str(ctx.exception))
+        self.assertEqual(self.personal.events[event_id], before)
+
     async def test_create_defaults_to_first_writable_calendar(self):
         created = await self.service.create_event(None, "종일 테스트", "2026-11-01")
         self.assertEqual(created["event"]["calendar_name"], "내 캘린더")

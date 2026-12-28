@@ -147,7 +147,13 @@ def register_tools(server: MCPServer, service: CalendarService, config: ServerCo
         event_id: Annotated[str, Field(description="수정할 일정의 event_id")],
         summary: str | None = None,
         start: Annotated[str | None, Field(description="새 시작. 시작만 바꾸면 기존 길이를 유지")] = None,
-        end: str | None = None,
+        end: Annotated[
+            str | None,
+            Field(
+                description="새 끝. 종일 일정은 마지막 날(포함). 반복 일정에서 end만 넘기면 시각만 반영되고, "
+                "종일 반복 일정은 한 회차의 start와 함께 지정해야 함"
+            ),
+        ] = None,
         all_day: bool | None = None,
         location: Annotated[str | None, Field(description="빈 문자열이면 삭제")] = None,
         description: Annotated[str | None, Field(description="빈 문자열이면 삭제")] = None,
