@@ -1,6 +1,7 @@
 import unittest
 
 import conftest  # noqa: F401
+import httpx2 as httpx
 
 from fake_caldav import FakeCalDAV
 from naver_calendar_mcp.caldav import AuthenticationError, CalDAVClient, CalDAVError
@@ -50,6 +51,34 @@ SUMMARY:작년 일정
 END:VEVENT
 END:VCALENDAR
 """
+
+
+def _broken(*lines: str) -> str:
+    return "\n".join(
+        [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Naver//Calendar//KO",
+            "BEGIN:VEVENT",
+            "UID:broken-1",
+            "DTSTAMP:20261001T000000Z",
+            "SUMMARY:깨진 회의",
+            *lines,
+            "END:VEVENT",
+            "END:VCALENDAR",
+            "",
+        ]
+    )
+
+
+_START = "DTSTART;TZID=Asia/Seoul:20261005T100000"
+
+BROKEN = {
+    "잘못된 BYDAY": _broken(_START, "RRULE:FREQ=WEEKLY;UNTIL=20270101;BYDAY=XX"),
+    "DTSTART 없음": _broken(),
+    "FREQ 없음": _broken(_START, "RRULE:INTERVAL=2"),
+    "파싱 오류": "iCalendar가 아닌 데이터",
+}
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -106,6 +135,54 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["count"], 2)
         result = await self.service.search_events("없는말", "2026-10-01", "2026-10-15")
         self.assertEqual(result["count"], 0)
+
+    async def test_list_events_skips_broken_event(self):
+        normal = await self.service.list_events("2026-10-12", "2026-10-12")
+        self.assertEqual(normal["count"], 2)
+        self.assertNotIn("skipped_event_ids", normal)
+        for name, data in BROKEN.items():
+            with self.subTest(name):
+                broken = self.fake.add_event(self.personal, "broken-1.ics", data)
+                result = await self.service.list_events("2026-10-12", "2026-10-12")
+                self.assertEqual(result, {**normal, "skipped_event_ids": [broken]})
+
+    async def test_search_events_skips_broken_event(self):
+        normal = await self.service.search_events("회의", "2026-10-01", "2026-10-15")
+        self.assertEqual(normal["count"], 2)
+        self.assertNotIn("skipped_event_ids", normal)
+        for name, data in BROKEN.items():
+            with self.subTest(name):
+                broken = self.fake.add_event(self.personal, "broken-1.ics", data)
+                result = await self.service.search_events("회의", "2026-10-01", "2026-10-15")
+                self.assertEqual(result, {**normal, "skipped_event_ids": [broken]})
+
+    async def test_skipped_events_are_collected_across_calendars(self):
+        first = self.fake.add_event(self.personal, "broken-1.ics", BROKEN["DTSTART 없음"])
+        second = self.fake.add_event(self.family, "broken-2.ics", BROKEN["파싱 오류"])
+        result = await self.service.list_events("2026-10-12", "2026-10-12")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["skipped_event_ids"], [first, second])
+
+    async def test_auth_and_connection_errors_are_not_skipped(self):
+        def unauthorized(request):
+            return httpx.Response(401)
+
+        def refused(request):
+            raise httpx.ConnectError("연결 거부", request=request)
+
+        for on_report, error in ((unauthorized, AuthenticationError), (refused, CalDAVError)):
+            with self.subTest(on_report.__name__):
+
+                def handle(request, on_report=on_report):  # 캘린더 탐색은 성공하고 일정 조회만 실패
+                    return on_report(request) if request.method == "REPORT" else self.fake.handle(request)
+
+                config = self.service.config
+                service = CalendarService(config, CalDAVClient(config, transport=httpx.MockTransport(handle)))
+                with self.assertRaises(error):
+                    await service.list_events("2026-10-12", "2026-10-12")
+                with self.assertRaises(error):
+                    await service.search_events("회의", "2026-10-01", "2026-10-15")
+                await service.aclose()
 
     async def test_create_get_update_delete(self):
         created = await self.service.create_event(

@@ -75,7 +75,10 @@ def register_tools(server: MCPServer, service: CalendarService, config: ServerCo
             bool, Field(description="설명·반복 규칙·알림까지 포함할지 여부")
         ] = False,
     ) -> dict[str, Any]:
-        """기간 안의 일정을 시간순으로 돌려줍니다. 반복 일정은 회차별로 펼쳐집니다."""
+        """기간 안의 일정을 시간순으로 돌려줍니다. 반복 일정은 회차별로 펼쳐집니다.
+
+        해석하지 못해 건너뛴 일정이 있으면 skipped_event_ids로 알립니다.
+        """
         return await service.list_events(start, end, calendar_ids, max_results, include_details)
 
     @server.tool(title="일정 검색", annotations=read)
@@ -87,7 +90,10 @@ def register_tools(server: MCPServer, service: CalendarService, config: ServerCo
         calendar_ids: CalendarIds = None,
         max_results: Annotated[int, Field(ge=1, le=200)] = 50,
     ) -> dict[str, Any]:
-        """텍스트로 일정을 검색합니다 (대소문자 무시, 부분 일치)."""
+        """텍스트로 일정을 검색합니다 (대소문자 무시, 부분 일치).
+
+        해석하지 못해 검색하지 못한 일정이 있으면 skipped_event_ids로 알립니다.
+        """
         return await service.search_events(query, start, end, calendar_ids, max_results)
 
     @server.tool(title="일정 상세", annotations=read)

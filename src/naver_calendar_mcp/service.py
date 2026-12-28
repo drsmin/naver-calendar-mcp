@@ -56,20 +56,30 @@ class CalendarService:
 
     async def _collect(
         self, calendars: list[CalendarInfo], start: datetime, end: datetime
-    ) -> list[tuple[CalendarInfo, EventResource, Any]]:
-        async def one(cal: CalendarInfo) -> list[tuple[CalendarInfo, EventResource, Any]]:
-            out = []
+    ) -> tuple[list[tuple[CalendarInfo, EventResource, Any]], list[str]]:
+        """(일정 회차 목록, 해석하지 못해 건너뛴 event_id 목록)을 돌려준다."""
+
+        async def one(cal: CalendarInfo) -> tuple[list[tuple[CalendarInfo, EventResource, Any]], list[str]]:
+            out, skipped = [], []
             for res in await self.client.query_events(cal, start, end):
                 try:
-                    ical = parse_calendar(res.data)
+                    occurrences = expand_events(parse_calendar(res.data), start, end)
                 except ValueError:
+                    skipped.append(res.href)
                     continue
-                for occurrence in expand_events(ical, start, end):
-                    out.append((cal, res, occurrence))
-            return out
+                out.extend((cal, res, occurrence) for occurrence in occurrences)
+            return out, skipped
 
         groups = await asyncio.gather(*(one(c) for c in calendars))
-        return [item for group in groups for item in group]
+        return (
+            [item for out, _ in groups for item in out],
+            [event_id for _, skipped in groups for event_id in skipped],
+        )
+
+    @staticmethod
+    def _with_skipped(result: dict[str, Any], skipped: list[str]) -> dict[str, Any]:
+        """건너뛴 일정이 있을 때만 응답에 알린다."""
+        return {**result, "skipped_event_ids": skipped} if skipped else result
 
     def _sort_key(self, item: dict[str, Any]) -> tuple[str, str]:
         start = item.get("start") or ""
@@ -87,6 +97,7 @@ class CalendarService:
     ) -> dict[str, Any]:
         start_dt, end_dt = self._range(start, end, default_days=1)
         calendars = await self._resolve_calendars(calendar_ids)
+        collected, skipped = await self._collect(calendars, start_dt, end_dt)
         items = [
             event_to_dict(
                 occ,
@@ -96,17 +107,18 @@ class CalendarService:
                 calendar_name=cal.name,
                 include_details=include_details,
             )
-            for cal, res, occ in await self._collect(calendars, start_dt, end_dt)
+            for cal, res, occ in collected
         ]
         items.sort(key=self._sort_key)
         limit = max(1, min(max_results, 500))
-        return {
+        result = {
             "timezone": self.config.timezone,
             "range": {"start": start_dt.isoformat(), "end": end_dt.isoformat()},
             "count": len(items),
             "truncated": len(items) > limit,
             "events": items[:limit],
         }
+        return self._with_skipped(result, skipped)
 
     async def search_events(
         self,
@@ -125,8 +137,9 @@ class CalendarService:
             end = (today + timedelta(days=270)).isoformat()
         start_dt, end_dt = self._range(start, end, default_days=365)
         calendars = await self._resolve_calendars(calendar_ids)
+        collected, skipped = await self._collect(calendars, start_dt, end_dt)
         items = []
-        for cal, res, occ in await self._collect(calendars, start_dt, end_dt):
+        for cal, res, occ in collected:
             haystack = " ".join(str(occ.get(k, "")) for k in ("SUMMARY", "DESCRIPTION", "LOCATION")).lower()
             if needle in haystack:
                 items.append(
@@ -134,13 +147,14 @@ class CalendarService:
                 )
         items.sort(key=self._sort_key)
         limit = max(1, min(max_results, 200))
-        return {
+        result = {
             "query": query,
             "range": {"start": start_dt.isoformat(), "end": end_dt.isoformat()},
             "count": len(items),
             "truncated": len(items) > limit,
             "events": items[:limit],
         }
+        return self._with_skipped(result, skipped)
 
     async def get_event(self, event_id: str) -> dict[str, Any]:
         res = await self.client.get_event(event_id)
