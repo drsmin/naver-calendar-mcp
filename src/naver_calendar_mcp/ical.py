@@ -333,6 +333,24 @@ def _shift_recurrence_refs(cal: icalendar.Calendar, master: icalendar.Event, del
             other.add("RECURRENCE-ID", rid + delta)
 
 
+def _recurring_end(start: datetime, old_end: datetime | None, end: datetime, tz: tzinfo) -> datetime:
+    """반복 일정의 종료만 바꿀 때: end의 날짜는 무시하고 시각만 첫 회차에 적용한다."""
+    one_day = timedelta(days=1)
+    if old_end is not None and old_end - start > one_day:
+        # 24시간이 넘는 일정: 끝나는 날은 그대로 둔다 (자정 종료는 전날의 끝으로 본다)
+        wall = _local(end, tz)
+        last = _last_day_of_timed(start, old_end, tz)
+        if wall.time() == time.min:
+            last += one_day
+        return datetime.combine(last, wall.time(), tzinfo=tz)
+    # 서머타임이 있어도 회차와 시각이 어긋나지 않게 일정 자체의 시간대로 비교한다
+    wall = _local(end, start.tzinfo or tz)
+    new_end = datetime.combine(start.date(), wall.time(), tzinfo=wall.tzinfo)
+    if new_end < start or (new_end == start and old_end == start + one_day):
+        new_end += one_day  # 자정을 넘겨 끝나는 일정
+    return new_end
+
+
 def _reschedule(
     cal: icalendar.Calendar,
     event: icalendar.Event,
@@ -362,14 +380,21 @@ def _reschedule(
     recurring = "RRULE" in event or "RDATE" in event
 
     if target_all_day:
+        if recurring and start is None and end is not None:
+            raise EventInputError(
+                "종일 반복 일정은 종료일(end)만으로 길이를 정할 수 없습니다. "
+                "한 회차의 시작일(start)과 마지막 날(end)을 함께 지정하세요."
+            )
         if start is None:
             new_start: date | datetime = _local(old_start, tz).date() if isinstance(old_start, datetime) else old_start
         else:
             new_start = _local(start, tz).date() if isinstance(start, datetime) else start
+        requested_start = new_start
         if recurring and start is not None and old_all_day:
             new_start = old_start  # 반복 일정의 날짜(요일) 변경은 rrule로 한다
         if end is not None:
-            new_end: date | datetime | None = _local(end, tz).date() if isinstance(end, datetime) else end
+            last_day = _local(end, tz).date() if isinstance(end, datetime) else end
+            new_end: date | datetime | None = new_start + (last_day - requested_start)
         elif old_end is None:
             new_end = None
         elif old_all_day:  # 기존 길이 유지 (마지막 날 기준)
@@ -397,8 +422,11 @@ def _reschedule(
             if not isinstance(end, datetime):
                 raise EventInputError("시간 일정의 종료는 시각이어야 합니다. 예: '2026-10-12T15:00'")
             new_end = end
-            if recurring and start is not None and not old_all_day:
-                new_end = new_start + (end - start)
+            if recurring and not old_all_day:
+                if start is not None:
+                    new_end = new_start + (end - start)
+                else:
+                    new_end = _recurring_end(old_start, old_end, end, tz)
         elif old_end is not None and not old_all_day:
             new_end = new_start + (old_end - old_start)  # 기존 길이 유지
         else:

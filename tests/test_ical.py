@@ -194,6 +194,70 @@ class RescheduleRegressionTests(unittest.TestCase):
         self.assertEqual(days, [5, 19, 26])  # 1/12는 계속 제외
         self.assertTrue(all(e.decoded("DTSTART").hour == 10 for e in jan))
 
+    def _recurring(self, start, end, rrule="FREQ=WEEKLY;BYDAY=MO", tz=KST):
+        _, raw = ical.build_event(summary="반복", start=start, end=end, tz=tz, rrule=rrule)
+        return ical.parse_calendar(raw)
+
+    def test_recurring_end_only_changes_time_of_day(self):
+        monday = datetime(2026, 1, 5, tzinfo=KST)
+        # (기존 시작 시, 기존 길이(시간), 새 종료, 기대하는 첫 회차 종료)
+        cases = [
+            (10, 1, datetime(2026, 12, 21, 12, tzinfo=KST), "2026-01-05T12:00:00+09:00"),
+            (10, 1, datetime(2026, 12, 21, 3, tzinfo=ZoneInfo("UTC")), "2026-01-05T12:00:00+09:00"),
+            (22, 1, datetime(2026, 12, 22, 1, tzinfo=KST), "2026-01-06T01:00:00+09:00"),
+            (22, 1, datetime(2026, 12, 22, 0, tzinfo=KST), "2026-01-06T00:00:00+09:00"),
+            (22, 3, datetime(2026, 12, 22, 2, tzinfo=KST), "2026-01-06T02:00:00+09:00"),
+            (22, 3, datetime(2026, 12, 21, 23, tzinfo=KST), "2026-01-05T23:00:00+09:00"),
+            (10, 24, datetime(2026, 12, 22, 10, tzinfo=KST), "2026-01-06T10:00:00+09:00"),
+            # 24시간이 넘는 일정은 끝나는 날을 유지
+            (22, 36, datetime(2026, 12, 23, 12, tzinfo=KST), "2026-01-07T12:00:00+09:00"),
+            (10, 38, datetime(2026, 12, 22, 23, tzinfo=KST), "2026-01-06T23:00:00+09:00"),
+            (10, 37, datetime(2026, 12, 23, 0, tzinfo=KST), "2026-01-07T00:00:00+09:00"),
+        ]
+        for hour, length, end, expected in cases:
+            with self.subTest(hour=hour, length=length, end=end):
+                start = monday.replace(hour=hour)
+                cal = self._recurring(start, start + timedelta(hours=length))
+                out = self._out(ical.update_event(cal, tz=KST, end=end))
+                self.assertEqual((out["start"], out["end"]), (start.isoformat(), expected))
+
+    def test_recurring_end_only_same_as_start_rejected(self):
+        cal = self._recurring(datetime(2026, 1, 5, 10, tzinfo=KST), datetime(2026, 1, 5, 11, tzinfo=KST))
+        with self.assertRaises(ical.EventInputError):
+            ical.update_event(cal, tz=KST, end=datetime(2026, 12, 21, 10, tzinfo=KST))
+
+    def test_recurring_end_only_uses_event_timezone_across_dst(self):
+        ny = ZoneInfo("America/New_York")
+        cal = self._recurring(datetime(2026, 1, 5, 10, tzinfo=ny), datetime(2026, 1, 5, 11, tzinfo=ny), tz=ny)
+        # 7월 회차(서머타임)의 뉴욕 12시를 한국 시각으로 넘긴 상황
+        data = ical.update_event(cal, tz=KST, end=datetime(2026, 7, 7, 1, tzinfo=KST))
+        ev = ical.master_event(ical.parse_calendar(data))
+        self.assertEqual(ev.decoded("DTEND") - ev.decoded("DTSTART"), timedelta(hours=2))
+
+    def test_recurring_all_day_start_and_end_change_length_only(self):
+        cal = self._recurring(date(2020, 1, 1), None, "FREQ=YEARLY")
+        out = self._out(ical.update_event(cal, tz=KST, start=date(2026, 12, 24), end=date(2026, 12, 25)))
+        self.assertEqual((out["start"], out["last_day"]), ("2020-01-01", "2020-01-02"))
+
+    def test_recurring_all_day_end_before_start_rejected(self):
+        cal = self._recurring(date(2020, 1, 1), None, "FREQ=YEARLY")
+        with self.assertRaises(ical.EventInputError):
+            ical.update_event(cal, tz=KST, start=date(2026, 12, 25), end=date(2026, 12, 24))
+
+    def test_recurring_timed_to_all_day_with_end_only_rejected(self):
+        cal = self._recurring(datetime(2026, 1, 5, 10, tzinfo=KST), None)
+        with self.assertRaises(ical.EventInputError):
+            ical.update_event(cal, tz=KST, end=date(2026, 12, 21), all_day=True)
+
+    def test_single_event_end_only_is_applied_as_is(self):
+        _, raw = ical.build_event(summary="출장", start=datetime(2026, 1, 5, 10, tzinfo=KST), end=None, tz=KST)
+        data = ical.update_event(ical.parse_calendar(raw), tz=KST, end=datetime(2026, 1, 7, 12, tzinfo=KST))
+        self.assertEqual(self._out(data)["end"], "2026-01-07T12:00:00+09:00")
+
+        _, raw = ical.build_event(summary="휴가", start=date(2026, 1, 5), end=None, tz=KST)
+        data = ical.update_event(ical.parse_calendar(raw), tz=KST, end=date(2026, 1, 7))
+        self.assertEqual(self._out(data)["last_day"], "2026-01-07")
+
 
 if __name__ == "__main__":
     unittest.main()
