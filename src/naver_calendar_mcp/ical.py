@@ -229,6 +229,24 @@ def _set_reminders(event: icalendar.Event, reminder_minutes: list[int] | None) -
         event.add_component(alarm)
 
 
+def _check_rrule(event: icalendar.Event, recur: icalendar.vRecur) -> None:
+    """조회할 때처럼 실제로 전개해 보고, 쓸 수 없는 규칙이면 ValueError를 낸다."""
+    if not recur.get("FREQ"):
+        raise ValueError("FREQ가 없습니다.")
+    if any(interval < 1 for interval in recur.get("INTERVAL", [])):
+        raise ValueError("INTERVAL은 1 이상이어야 합니다.")  # 0이면 전개가 끝나지 않는다
+    # 기존 일정의 다른 속성(EXDATE 등)에 영향받지 않게 시작과 규칙만으로 확인한다
+    probe = icalendar.Event()
+    probe["DTSTART"] = event["DTSTART"]
+    probe.add("RRULE", recur)
+    cal = icalendar.Calendar()
+    cal.add_component(probe)
+    start = event.decoded("DTSTART")
+    if not isinstance(start, datetime):
+        start = datetime.combine(start, time.min)
+    expand_events(cal, start, start + timedelta(seconds=1))
+
+
 def _set_rrule(event: icalendar.Event, rrule: str | None) -> None:
     if rrule is None:
         return
@@ -239,8 +257,12 @@ def _set_rrule(event: icalendar.Event, rrule: str | None) -> None:
         text = text[6:]
     if not text:
         return  # 빈 문자열 = 반복 해제
+    if _decoded(event, "DTSTART") is None:
+        raise EventInputError("기존 일정의 시작 시각을 알 수 없어 수정할 수 없습니다.")
     try:
-        event.add("RRULE", icalendar.vRecur.from_ical(text))
+        recur = icalendar.vRecur.from_ical(text)
+        _check_rrule(event, recur)
+        event.add("RRULE", recur)
     except Exception as exc:
         raise EventInputError(f"반복 규칙(RRULE)을 해석하지 못했습니다: {rrule!r} (예: 'FREQ=WEEKLY;BYDAY=MO')") from exc
 
