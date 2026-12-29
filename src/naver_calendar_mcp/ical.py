@@ -84,7 +84,10 @@ def parse_calendar(data: str | bytes) -> icalendar.Calendar:
 
 def expand_events(cal: icalendar.Calendar, start: datetime, end: datetime) -> list[icalendar.Event]:
     """구간 안에 걸치는 일정(반복 일정은 각 회차)을 돌려준다."""
-    return list(recurring_ical_events.of(cal).between(start, end))
+    try:
+        return list(recurring_ical_events.of(cal).between(start, end))
+    except Exception as exc:  # DTSTART 누락, 잘못된 RRULE 등 (KeyError·TypeError도 그대로 올라온다)
+        raise ValueError(f"일정을 전개하지 못했습니다: {exc}") from exc
 
 
 def master_event(cal: icalendar.Calendar) -> icalendar.Event:
