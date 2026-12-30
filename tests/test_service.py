@@ -81,6 +81,32 @@ BROKEN = {
 }
 
 
+BAD_RRULES = [
+    "매주 월요일",
+    "INTERVAL=2",
+    "FREQ=",
+    "FREQ=FOO",
+    "FREQ=DAILY,WEEKLY",
+    "FREQ=WEEKLY;UNTIL=2026-12-31",
+    "FREQ=WEEKLY;BYDAY=XX",
+    "FREQ=WEEKLY;FOO=1",
+    "FREQ=DAILY;INTERVAL=0",
+    "FREQ=DAILY;INTERVAL=-1",
+    "RRULE:INTERVAL=2",
+]
+
+GOOD_RRULES = [
+    "FREQ=WEEKLY;BYDAY=MO,WE",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO",
+    "FREQ=DAILY;COUNT=10;INTERVAL=2",  # 저장할 때 icalendar가 정렬하는 순서
+    "FREQ=WEEKLY;UNTIL=20261231",
+    "FREQ=WEEKLY;UNTIL=20261231T145959Z",
+    "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1",
+    "FREQ=MONTHLY;BYMONTHDAY=-1",
+    "FREQ=YEARLY",
+]
+
+
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.fake = FakeCalDAV()
@@ -233,6 +259,52 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.service.update_event(event_id, end="2026-12-25")
         self.assertIn("start", str(ctx.exception))
         self.assertEqual(self.personal.events[event_id], before)
+
+    async def test_unusable_rrule_rejected_before_saving(self):
+        before = dict(self.personal.events)
+        for rrule in BAD_RRULES:
+            for start in ("2026-10-05", "2026-10-05T10:00"):
+                with self.subTest("생성", rrule=rrule, start=start):
+                    with self.assertRaises(EventInputError) as ctx:
+                        await self.service.create_event(None, "반복", start, rrule=rrule)
+                    self.assertIn("FREQ=WEEKLY;BYDAY=MO", str(ctx.exception))
+            with self.subTest("수정", rrule=rrule):
+                with self.assertRaises(EventInputError) as ctx:
+                    await self.service.update_event(self.weekly, rrule=rrule)
+                self.assertIn("FREQ=WEEKLY;BYDAY=MO", str(ctx.exception))
+        self.assertFalse(any(method == "PUT" for method, _ in self.fake.requests))
+        self.assertEqual(self.personal.events, before)
+
+    async def test_usable_rrule_saved_and_listed(self):
+        for rrule in GOOD_RRULES:
+            expected = rrule.removeprefix("RRULE:")
+            for start in ("2026-10-05", "2026-10-05T10:00"):
+                with self.subTest("생성", rrule=rrule, start=start):
+                    created = await self.service.create_event(None, "반복", start, rrule=rrule)
+                    event = created["event"]
+                    self.assertEqual(event["rrule"], expected)
+                    day = await self.service.list_events("2026-10-05", "2026-10-05")
+                    self.assertIn(event["event_id"], [e["event_id"] for e in day["events"]])
+                    self.assertNotIn("skipped_event_ids", day)
+            with self.subTest("수정", rrule=rrule):
+                updated = await self.service.update_event(self.weekly, rrule=rrule)
+                self.assertEqual(updated["event"]["rrule"], expected)
+                day = await self.service.list_events("2026-10-05", "2026-10-05")
+                self.assertIn(self.weekly, [e["event_id"] for e in day["events"]])
+                self.assertNotIn("skipped_event_ids", day)
+
+    async def test_empty_rrule_clears_recurrence(self):
+        updated = await self.service.update_event(self.weekly, rrule="")
+        self.assertNotIn("rrule", updated["event"])
+        day = await self.service.list_events("2026-10-12", "2026-10-12")
+        self.assertNotIn(self.weekly, [e["event_id"] for e in day["events"]])
+
+    async def test_update_rrule_without_dtstart_rejected(self):
+        broken = self.fake.add_event(self.personal, "broken-1.ics", BROKEN["DTSTART 없음"])
+        with self.assertRaises(EventInputError) as ctx:
+            await self.service.update_event(broken, rrule="FREQ=DAILY")
+        self.assertIn("시작 시각", str(ctx.exception))
+        self.assertFalse(any(method == "PUT" for method, _ in self.fake.requests))
 
     async def test_create_defaults_to_first_writable_calendar(self):
         created = await self.service.create_event(None, "종일 테스트", "2026-11-01")
