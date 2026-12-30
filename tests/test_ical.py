@@ -343,6 +343,61 @@ class RescheduleRegressionTests(unittest.TestCase):
         data = ical.update_event(ical.parse_calendar(raw), tz=KST, end=date(2026, 1, 7))
         self.assertEqual(self._out(data)["last_day"], "2026-01-07")
 
+    def _floating(self, end="20260105T110000"):
+        """시간대 없는(floating) 반복 일정: 1/19는 제외, 1/12는 1/13 14시로 옮김."""
+        return self._series(
+            ":20260105T100000",
+            f":{end}",
+            ":20260119T100000",
+            ":20260112T100000",
+            ":20260113T140000",
+            ":20260113T150000",
+        )
+
+    def test_floating_single_event_end_only(self):
+        raw = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:f1\r\n"
+            "DTSTAMP:20260101T000000Z\r\nDTSTART:20260105T100000\r\nDTEND:20260105T110000\r\n"
+            "SUMMARY:회의\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        # 한국 12시를 현지 시각과 UTC로 넘긴 상황
+        for end in (datetime(2026, 1, 5, 12, tzinfo=KST), datetime(2026, 1, 5, 3, tzinfo=ZoneInfo("UTC"))):
+            with self.subTest(end=end):
+                data = ical.update_event(ical.parse_calendar(raw), tz=KST, end=end)
+                out = self._out(data)
+                self.assertEqual((out["start"], out["end"]), ("2026-01-05T10:00:00+09:00", "2026-01-05T12:00:00+09:00"))
+                ev = ical.master_event(ical.parse_calendar(data))
+                self.assertIsNone(ev.decoded("DTSTART").tzinfo)
+                self.assertIsNone(ev.decoded("DTEND").tzinfo)
+        with self.assertRaises(ical.EventInputError):
+            ical.update_event(ical.parse_calendar(raw), tz=KST, end=datetime(2026, 1, 5, 9, tzinfo=KST))
+
+    def test_floating_recurring_end_only(self):
+        cases = [
+            ("20260105T110000", datetime(2026, 12, 21, 12, tzinfo=KST), "2026-01-05T12:00:00+09:00"),
+            ("20260106T230000", datetime(2026, 12, 22, 22, tzinfo=KST), "2026-01-06T22:00:00+09:00"),
+        ]
+        for old_end, end, expected in cases:
+            with self.subTest(old_end=old_end):
+                data = ical.update_event(self._floating(old_end), tz=KST, end=end)
+                out = self._out(data)
+                self.assertEqual((out["start"], out["end"]), ("2026-01-05T10:00:00+09:00", expected))
+                self.assertEqual(
+                    self._january(data),
+                    ["2026-01-05T10:00:00+09:00", "2026-01-13T14:00:00+09:00", "2026-01-26T10:00:00+09:00"],
+                )
+
+    def test_floating_recurring_redundant_all_day_false(self):
+        out = self._out(ical.update_event(self._floating(), tz=KST, all_day=False))
+        self.assertEqual((out["start"], out["end"]), ("2026-01-05T10:00:00+09:00", "2026-01-05T11:00:00+09:00"))
+
+    def test_floating_recurring_time_change_keeps_exdates_and_moved_occurrence(self):
+        data = ical.update_event(self._floating(), tz=KST, start=datetime(2026, 12, 21, 11, tzinfo=KST))
+        self.assertEqual(
+            self._january(data),
+            ["2026-01-05T11:00:00+09:00", "2026-01-13T14:00:00+09:00", "2026-01-26T11:00:00+09:00"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
