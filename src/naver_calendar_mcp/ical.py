@@ -459,6 +459,11 @@ def _reschedule(
         if recurring and not old_all_day:
             _recurrence_refs_to_dates(cal, event, day_tz)
     else:
+        # 시간대 없는(floating) 일정: 설정 시간대로 계산하고, 시작을 바꾸지 않으면 시간대 없이 저장한다
+        keep_floating = start is None and isinstance(old_start, datetime) and old_start.tzinfo is None
+        if keep_floating:
+            old_start = _local(old_start, tz)
+            old_end = _local(old_end, tz) if old_end is not None else None
         if start is None:
             if old_all_day:
                 raise EventInputError("종일 일정을 시간 일정으로 바꾸려면 시작 시각(start)을 함께 지정하세요.")
@@ -491,6 +496,8 @@ def _reschedule(
                 _recurrence_refs_to_times(cal, event, dtstart, tz)
             else:
                 _shift_recurrence_refs(cal, event, dtstart - _local(old_start, tz))
+        if keep_floating:
+            dtstart, dtend = (_local(value, tz).replace(tzinfo=None) for value in (dtstart, dtend))
 
     for name in ("DTSTART", "DTEND", "DURATION"):
         if name in event:
