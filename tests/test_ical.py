@@ -194,6 +194,91 @@ class RescheduleRegressionTests(unittest.TestCase):
         self.assertEqual(days, [5, 19, 26])  # 1/12는 계속 제외
         self.assertTrue(all(e.decoded("DTSTART").hour == 10 for e in jan))
 
+    def _series(self, start, end, exdate, moved_id, moved_start, moved_end, rrule="FREQ=WEEKLY;BYDAY=MO"):
+        """한 회차는 제외하고 한 회차는 따로 옮겨 둔 반복 일정."""
+        return ical.parse_calendar(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n"
+            f"BEGIN:VEVENT\r\nUID:w1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART{start}\r\nDTEND{end}\r\n"
+            f"RRULE:{rrule}\r\nEXDATE{exdate}\r\nSUMMARY:주간\r\nEND:VEVENT\r\n"
+            f"BEGIN:VEVENT\r\nUID:w1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID{moved_id}\r\n"
+            f"DTSTART{moved_start}\r\nDTEND{moved_end}\r\nSUMMARY:주간(옮김)\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+
+    def _january(self, data):
+        start = datetime(2026, 1, 1, tzinfo=KST)
+        events = ical.expand_events(ical.parse_calendar(data), start, start + timedelta(days=31))
+        return sorted(ical.event_to_dict(e, tz=KST)["start"] for e in events)
+
+    def test_recurring_timed_to_all_day_keeps_exdates_and_moved_occurrence(self):
+        seoul = ";TZID=Asia/Seoul:"
+        moved = (f"{seoul}20260112T140000", f"{seoul}20260112T150000")
+        cases = {
+            "현지 시각": self._series(
+                f"{seoul}20260105T100000",
+                f"{seoul}20260105T110000",
+                f"{seoul}20260119T100000",
+                f"{seoul}20260112T100000",
+                *moved,
+            ),
+            # 08시는 UTC로 전날 23시
+            "제외한 날과 회차만 UTC": self._series(
+                f"{seoul}20260105T080000",
+                f"{seoul}20260105T090000",
+                ":20260118T230000Z",
+                ":20260111T230000Z",
+                *moved,
+            ),
+            "모두 UTC": self._series(
+                ":20260104T230000Z",
+                ":20260105T000000Z",
+                ":20260118T230000Z",
+                ":20260111T230000Z",
+                *moved,
+                rrule="FREQ=WEEKLY",
+            ),
+        }
+        for name, cal in cases.items():
+            with self.subTest(name):
+                data = ical.update_event(cal, tz=KST, all_day=True)
+                self.assertEqual(self._january(data), ["2026-01-05", "2026-01-12T14:00:00+09:00", "2026-01-26"])
+
+    def test_recurring_timed_to_all_day_uses_event_timezone(self):
+        ny = ";TZID=America/New_York:"
+        # 뉴욕 월요일 20시 = 한국 화요일 10시
+        cal = self._series(
+            f"{ny}20260105T200000",
+            f"{ny}20260105T210000",
+            f"{ny}20260119T200000",
+            ":20260113T010000Z",
+            f"{ny}20260112T210000",
+            f"{ny}20260112T220000",
+        )
+        data = ical.update_event(cal, tz=KST, all_day=True)
+        self.assertEqual(self._january(data), ["2026-01-05", "2026-01-13T11:00:00+09:00", "2026-01-26"])
+
+    def test_recurring_all_day_to_timed_keeps_exdates_and_moved_occurrence(self):
+        day = ";VALUE=DATE:"
+        starts = {
+            "현지 시각": datetime(2026, 1, 5, 8, tzinfo=KST),
+            "UTC": datetime(2026, 1, 4, 23, tzinfo=ZoneInfo("UTC")),
+        }
+        for name, start in starts.items():
+            with self.subTest(name):
+                cal = self._series(
+                    f"{day}20260105",
+                    f"{day}20260106",
+                    f"{day}20260119",
+                    f"{day}20260112",
+                    f"{day}20260113",
+                    f"{day}20260114",
+                    rrule="FREQ=WEEKLY",
+                )
+                data = ical.update_event(cal, tz=KST, start=start)
+                self.assertEqual(
+                    self._january(data), ["2026-01-05T08:00:00+09:00", "2026-01-13", "2026-01-26T08:00:00+09:00"]
+                )
+
     def _recurring(self, start, end, rrule="FREQ=WEEKLY;BYDAY=MO", tz=KST):
         _, raw = ical.build_event(summary="반복", start=start, end=end, tz=tz, rrule=rrule)
         return ical.parse_calendar(raw)

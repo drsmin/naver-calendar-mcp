@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
@@ -334,25 +335,51 @@ def _last_day_of_timed(start: datetime, end: datetime, tz: tzinfo) -> date:
     return max(last, s_local.date())
 
 
-def _shift_recurrence_refs(cal: icalendar.Calendar, master: icalendar.Event, delta: timedelta) -> None:
-    """반복 시작 시각을 옮길 때 EXDATE와 예외 일정의 RECURRENCE-ID도 같이 옮긴다."""
-    if not delta:
-        return
+def _recurring_day_tz(start: datetime, tz: tzinfo) -> tzinfo:
+    """반복 일정의 날짜를 정할 시간대: 일정 자체의 시간대, UTC나 시간대 없는 일정이면 설정 시간대."""
+    return tz if start.tzinfo is None or start.tzname() == "UTC" else start.tzinfo
+
+
+def _convert_recurrence_refs(
+    cal: icalendar.Calendar,
+    master: icalendar.Event,
+    convert: Callable[[date | datetime], date | datetime],
+) -> None:
+    """EXDATE와 예외 일정의 RECURRENCE-ID가 바뀐 회차를 계속 가리키도록 convert로 바꾼다."""
     if "EXDATE" in master:
         values = []
         for prop in master.get("EXDATE") if isinstance(master.get("EXDATE"), list) else [master.get("EXDATE")]:
             values.extend(item.dt for item in prop.dts)
         del master["EXDATE"]
         for value in values:
-            master.add("EXDATE", value + delta if isinstance(value, datetime) else value)
+            master.add("EXDATE", convert(value))
     uid = master.get("UID")
     for other in cal.walk("VEVENT"):
         if other is master or other.get("UID") != uid or "RECURRENCE-ID" not in other:
             continue
         rid = other.decoded("RECURRENCE-ID")
-        if isinstance(rid, datetime):
-            del other["RECURRENCE-ID"]
-            other.add("RECURRENCE-ID", rid + delta)
+        del other["RECURRENCE-ID"]
+        other.add("RECURRENCE-ID", convert(rid))
+
+
+def _shift_recurrence_refs(cal: icalendar.Calendar, master: icalendar.Event, delta: timedelta) -> None:
+    """반복 시작 시각을 옮길 때 제외한 날과 옮긴 회차도 같이 옮긴다."""
+    if delta:
+        _convert_recurrence_refs(cal, master, lambda v: v + delta if isinstance(v, datetime) else v)
+
+
+def _recurrence_refs_to_dates(cal: icalendar.Calendar, master: icalendar.Event, tz: tzinfo) -> None:
+    """시간 → 종일 전환: 회차의 시각을 tz 기준 날짜로 바꾼다."""
+    _convert_recurrence_refs(cal, master, lambda v: _local(v, tz).date() if isinstance(v, datetime) else v)
+
+
+def _recurrence_refs_to_times(cal: icalendar.Calendar, master: icalendar.Event, start: datetime, tz: tzinfo) -> None:
+    """종일 → 시간 전환: 회차의 날짜(tz 기준)에 새 시작 시각을 붙인다."""
+    # 시작을 UTC 등으로 넘기면 start의 날짜가 tz 기준 날짜와 다를 수 있다
+    offset = start.date() - _local(start, tz).date()
+    _convert_recurrence_refs(
+        cal, master, lambda v: v if isinstance(v, datetime) else datetime.combine(v + offset, start.timetz())
+    )
 
 
 def _recurring_end(start: datetime, old_end: datetime | None, end: datetime, tz: tzinfo) -> datetime:
@@ -407,8 +434,11 @@ def _reschedule(
                 "종일 반복 일정은 종료일(end)만으로 길이를 정할 수 없습니다. "
                 "한 회차의 시작일(start)과 마지막 날(end)을 함께 지정하세요."
             )
+        day_tz = _recurring_day_tz(old_start, tz) if recurring and isinstance(old_start, datetime) else tz
         if start is None:
-            new_start: date | datetime = _local(old_start, tz).date() if isinstance(old_start, datetime) else old_start
+            new_start: date | datetime = (
+                _local(old_start, day_tz).date() if isinstance(old_start, datetime) else old_start
+            )
         else:
             new_start = _local(start, tz).date() if isinstance(start, datetime) else start
         requested_start = new_start
@@ -422,10 +452,12 @@ def _reschedule(
         elif old_all_day:  # 기존 길이 유지 (마지막 날 기준)
             new_end = new_start + (old_end - old_start) - timedelta(days=1)
         elif start is None:  # 시간 → 종일 전환: 원래 걸쳐 있던 날짜를 유지
-            new_end = _last_day_of_timed(old_start, old_end, tz)
+            new_end = _last_day_of_timed(old_start, old_end, day_tz)
         else:
             new_end = None
         dtstart, dtend = _normalize_range(new_start, new_end, True)
+        if recurring and not old_all_day:
+            _recurrence_refs_to_dates(cal, event, day_tz)
     else:
         if start is None:
             if old_all_day:
@@ -454,8 +486,11 @@ def _reschedule(
         else:
             new_end = None
         dtstart, dtend = _normalize_range(new_start, new_end, False)
-        if recurring and not old_all_day and isinstance(dtstart, datetime):
-            _shift_recurrence_refs(cal, event, dtstart - _local(old_start, tz))
+        if recurring and isinstance(dtstart, datetime):
+            if old_all_day:
+                _recurrence_refs_to_times(cal, event, dtstart, tz)
+            else:
+                _shift_recurrence_refs(cal, event, dtstart - _local(old_start, tz))
 
     for name in ("DTSTART", "DTEND", "DURATION"):
         if name in event:

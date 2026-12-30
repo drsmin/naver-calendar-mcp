@@ -251,6 +251,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             [("2026-12-21T10:00:00+09:00", "2026-12-21T12:00:00+09:00")],
         )
 
+    async def test_update_recurring_to_all_day_keeps_exdate_and_moved_occurrence(self):
+        moved = (
+            "BEGIN:VEVENT\nUID:weekly-1\nDTSTAMP:20261001T000000Z\n"
+            "RECURRENCE-ID;TZID=Asia/Seoul:20261012T100000\nDTSTART;TZID=Asia/Seoul:20261012T140000\n"
+            "DTEND;TZID=Asia/Seoul:20261012T150000\nSUMMARY:주간 회의\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+        data = WEEKLY.replace("SUMMARY:", "EXDATE;TZID=Asia/Seoul:20261019T100000\nSUMMARY:")
+        event_id = self.fake.add_event(self.personal, "weekly-1.ics", data.replace("END:VCALENDAR\n", moved))
+        await self.service.update_event(event_id, all_day=True)
+        result = await self.service.list_events("2026-10-01", "2026-10-31", calendar_ids=["내 캘린더"])
+        self.assertEqual(
+            [e["start"] for e in result["events"]], ["2026-10-05", "2026-10-12T14:00:00+09:00", "2026-10-26"]
+        )
+
     async def test_update_recurring_all_day_end_only_leaves_event_unchanged(self):
         created = await self.service.create_event(None, "기념일", "2020-01-01", rrule="FREQ=YEARLY")
         event_id = created["event"]["event_id"]
